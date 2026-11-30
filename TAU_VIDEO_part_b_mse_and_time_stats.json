@@ -1,0 +1,26 @@
+{
+  "flow s/frame-pair, standard (Partner A), pairs 0-2": 63.57839314142863,
+  "flow s/frame-pair, faster (Partner B), pairs 0-2": 11.546694278717041,
+  "[TAU, TIME] faster": 1333.6658313274384,
+  "[TAU, TIME] fixed borders": 1295.3047244548798,
+  "[MSE] input.avi": {
+    "main_tau_video (uint8)": 60.2267868043959,
+    "float": 505.4806960963027,
+    "frames": 80
+  },
+  "[MSE] 206784514_204326250_stabilized_video.avi": {
+    "main_tau_video (uint8)": 19.612114961144496,
+    "float": 66.7954873630823,
+    "frames": 80
+  },
+  "[MSE] 206784514_204326250_faster_stabilized_video.avi": {
+    "main_tau_video (uint8)": 24.796946255807015,
+    "float": 73.58140519115203,
+    "frames": 80
+  },
+  "[MSE] 206784514_204326250_fixed_borders_stabilized_video.avi": {
+    "main_tau_video (uint8)": 20.051927527885884,
+    "float": 36.17919792098419,
+    "frames": 80
+  }
+}
