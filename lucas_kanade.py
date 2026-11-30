@@ -358,6 +358,21 @@ def lucas_kanade_video_stabilization(input_video_path: str,
         cv2.destroyAllWindows()
 
 
+# Parameters of the faster LK step (tune in Step 6).
+# Images with at most this many pixels are solved densely (every pixel).
+FASTER_LK_MAX_DENSE_PIXELS = 10000
+# A pixel is a corner if its Harris response > this fraction of the max.
+HARRIS_RELATIVE_THRESHOLD = 0.01
+HARRIS_K = 0.04
+# Windows with det(M) below this are treated as unsolvable (flow = 0).
+LK_MIN_DETERMINANT = 1e-6
+# max_iter is the MAXIMAL number of steps per level: stop a level early once
+# a step changes the MEAN flow by less than this many full-resolution pixels
+# (|mean du| + |mean dv|). The mean is what the stabilizer uses. Each skipped
+# step saves one warp_image (griddata) call. 0 disables early stopping.
+FASTER_LK_CONVERGENCE_THRESHOLD = 0.02
+
+
 def faster_lucas_kanade_step(I1: np.ndarray,
                              I2: np.ndarray,
                              window_size: int) -> tuple[np.ndarray, np.ndarray]:
@@ -380,12 +395,64 @@ def faster_lucas_kanade_step(I1: np.ndarray,
         (du, dv): tuple of np.ndarray-s. Each one of the shape of the
         original image. dv encodes the shift in rows and du in columns.
     """
+    # (1) Small pyramid levels: the dense step is cheap, and these levels
+    # find most of the motion, so solve every pixel.
+    if I1.size <= FASTER_LK_MAX_DENSE_PIXELS:
+        return lucas_kanade_step(I1, I2, window_size)
 
+    I1 = I1.astype(np.float64)
+    I2 = I2.astype(np.float64)
     du = np.zeros(I1.shape)
     dv = np.zeros(I1.shape)
-    """INSERT YOUR CODE HERE.
-    Calculate du and dv correctly.
-    """
+    half = window_size // 2
+
+    # (2) Find corners in I2: windows where M has two large eigenvalues,
+    # i.e. exactly where the LK system is well-conditioned.
+    response = cv2.cornerHarris(I2.astype(np.float32), blockSize=window_size,
+                                ksize=3, k=HARRIS_K)
+    if response.max() <= 0:
+        return du, dv
+    is_corner = response > HARRIS_RELATIVE_THRESHOLD * response.max()
+    # Drop corners whose window would leave the image.
+    is_corner[:half, :] = False
+    is_corner[-half:, :] = False
+    is_corner[:, :half] = False
+    is_corner[:, -half:] = False
+    rows, cols = np.nonzero(is_corner)
+    if rows.size == 0:
+        return du, dv
+
+    # Same derivatives as lucas_kanade_step (Ix, Iy from I2; It = I2 - I1).
+    Ix = signal.convolve2d(I2, X_DERIVATIVE_FILTER, mode='same')
+    Iy = signal.convolve2d(I2, Y_DERIVATIVE_FILTER, mode='same')
+    It = I2 - I1
+
+    # Gather the window around every corner at once:
+    # windows[k] is the window_size x window_size patch centred on corner k.
+    def corner_windows(image):
+        all_windows = np.lib.stride_tricks.sliding_window_view(
+            image, (window_size, window_size))
+        return all_windows[rows - half, cols - half]
+
+    wx, wy, wt = corner_windows(Ix), corner_windows(Iy), corner_windows(It)
+
+    # Build M = A^T A and A^T b for every corner (sums over each window).
+    sum_xx = (wx * wx).sum(axis=(1, 2))
+    sum_yy = (wy * wy).sum(axis=(1, 2))
+    sum_xy = (wx * wy).sum(axis=(1, 2))
+    sum_xt = (wx * wt).sum(axis=(1, 2))
+    sum_yt = (wy * wt).sum(axis=(1, 2))
+
+    # Solve [sum_xx sum_xy; sum_xy sum_yy] [u v]^T = -[sum_xt sum_yt]^T
+    # with the closed-form 2x2 inverse; unsolvable windows stay 0.
+    det = sum_xx * sum_yy - sum_xy ** 2
+    ok = np.abs(det) > LK_MIN_DETERMINANT
+    u = (-sum_yy[ok] * sum_xt[ok] + sum_xy[ok] * sum_yt[ok]) / det[ok]
+    v = (sum_xy[ok] * sum_xt[ok] - sum_xx[ok] * sum_yt[ok]) / det[ok]
+
+    # (3) Maps are zero everywhere except at the corners.
+    du[rows[ok], cols[ok]] = u
+    dv[rows[ok], cols[ok]] = v
     return du, dv
 
 
@@ -407,23 +474,130 @@ def faster_lucas_kanade_optical_flow(
         (u, v): tuple of np.ndarray-s. Each one of the shape of the
         original image. v encodes the shift in rows and u in columns.
     """
+    original_height, original_width = I1.shape
     h_factor = int(np.ceil(I1.shape[0] / (2 ** num_levels)))
     w_factor = int(np.ceil(I1.shape[1] / (2 ** num_levels)))
     IMAGE_SIZE = (w_factor * (2 ** num_levels),
-                  h_factor * (2 ** num_levels))
-    if I1.shape != IMAGE_SIZE:
+                  h_factor * (2 ** num_levels))  # (width, height) for cv2
+    I1 = I1.astype(np.float64)
+    I2 = I2.astype(np.float64)
+    if I1.shape != IMAGE_SIZE[::-1]:
         I1 = cv2.resize(I1, IMAGE_SIZE)
-    if I2.shape != IMAGE_SIZE:
+    if I2.shape != IMAGE_SIZE[::-1]:
         I2 = cv2.resize(I2, IMAGE_SIZE)
     pyramid_I1 = build_pyramid(I1, num_levels)  # create levels list for I1
     pyarmid_I2 = build_pyramid(I2, num_levels)  # create levels list for I1
     u = np.zeros(pyarmid_I2[-1].shape)  # create u in the size of smallest image
     v = np.zeros(pyarmid_I2[-1].shape)  # create v in the size of smallest image
-    """INSERT YOUR CODE HERE.
-    Replace u and v with their true value."""
-    u = np.zeros(I1.shape)
-    v = np.zeros(I1.shape)
+    # Coarse to fine: pyramid index num_levels is the smallest image.
+    for level in range(num_levels, -1, -1):
+        I1_level = pyramid_I1[level]
+        I2_level = pyarmid_I2[level]
+        for _ in range(max_iter):
+            # Always warp the ORIGINAL I2 of this level by the TOTAL flow
+            # (one interpolation, no accumulated blur). With zero flow the
+            # warp is the identity, so skip the expensive griddata call.
+            if u.any() or v.any():
+                I2_warp = warp_image(I2_level, u, v)
+            else:
+                I2_warp = I2_level
+            du, dv = faster_lucas_kanade_step(I1_level, I2_warp, window_size)
+            u = u + du
+            v = v + dv
+            # Early stop: another step would barely move the mean flow.
+            # 2**level converts this level's pixels to full-size pixels.
+            half = window_size // 2
+            mean_change = (abs(du[half:-half, half:-half].mean())
+                           + abs(dv[half:-half, half:-half].mean()))
+            if mean_change * 2 ** level < FASTER_LK_CONVERGENCE_THRESHOLD:
+                break
+        if level > 0:
+            # Move to the next (2x bigger) level: resize the flow and double
+            # it, since a 1-pixel shift here is a 2-pixel shift there.
+            next_h, next_w = pyramid_I1[level - 1].shape
+            u = 2 * cv2.resize(u, (next_w, next_h))
+            v = 2 * cv2.resize(v, (next_w, next_h))
+    # Return the flow at the caller's image size (as the standard version).
+    if u.shape != (original_height, original_width):
+        u = cv2.resize(u, (original_width, original_height)) * (
+            original_width / u.shape[1])
+        v = cv2.resize(v, (original_width, original_height)) * (
+            original_height / v.shape[0])
     return u, v
+
+
+def _faster_stabilization(input_video_path: str, output_video_path: str,
+                          window_size: int, max_iter: int, num_levels: int,
+                          crop: tuple[int, int, int, int] = (0, 0, 0, 0)
+                          ) -> None:
+    """Shared body of sections 11 and 12.
+
+    Same recipe as lucas_kanade_video_stabilization, with
+    faster_lucas_kanade_optical_flow. Every output frame (including the
+    first) is cropped by crop = (start_rows, end_rows, start_cols, end_cols);
+    (0, 0, 0, 0) means no crop.
+    """
+    start_rows, end_rows, start_cols, end_cols = crop
+    capture = cv2.VideoCapture(input_video_path)
+    writer = None
+    try:
+        if not capture.isOpened():
+            raise ValueError(f"Cannot open input video: {input_video_path}")
+        parameters = get_video_parameters(capture)
+        success, first_frame = capture.read()
+        if not success:
+            raise ValueError("Input video capture read failed")
+        first_frame = cv2.cvtColor(first_frame, cv2.COLOR_BGR2GRAY)
+        original_height, original_width = first_frame.shape
+        out_rows = slice(start_rows, original_height - end_rows)
+        out_cols = slice(start_cols, original_width - end_cols)
+        out_height = original_height - start_rows - end_rows
+        out_width = original_width - start_cols - end_cols
+        if out_height <= 0 or out_width <= 0:
+            raise ValueError("Crop is larger than the video frame")
+        # VideoWriter silently drops frames whose size differs from this.
+        writer = cv2.VideoWriter(output_video_path,
+                                 cv2.VideoWriter_fourcc(*'XVID'),
+                                 capture.get(cv2.CAP_PROP_FPS),
+                                 (out_width, out_height), isColor=False)
+        writer.write(np.ascontiguousarray(first_frame[out_rows, out_cols]))
+
+        factor = 2 ** num_levels
+        height = int(np.ceil(original_height / factor)) * factor
+        width = int(np.ceil(original_width / factor)) * factor
+        working_size = (width, height)
+        half = window_size // 2
+        valid = (slice(half, height - half), slice(half, width - half))
+        prev_frame = cv2.resize(first_frame, working_size).astype(np.float64)
+        # Accumulated shift from the current frame back to frame 1.
+        total_u, total_v = 0.0, 0.0
+
+        for _ in tqdm(range(1, parameters['frame_count']),
+                      desc="Stabilizing video (faster)"):
+            success, curr_frame = capture.read()
+            if not success:
+                break
+            curr_frame = cv2.cvtColor(curr_frame, cv2.COLOR_BGR2GRAY)
+            curr_frame = cv2.resize(curr_frame,
+                                    working_size).astype(np.float64)
+            du, dv = faster_lucas_kanade_optical_flow(
+                prev_frame, curr_frame, window_size, max_iter, num_levels)
+            # One global translation per frame, accumulated to frame 1.
+            total_u += float(np.mean(du[valid]))
+            total_v += float(np.mean(dv[valid]))
+            u = np.full((height, width), total_u)
+            v = np.full((height, width), total_v)
+            stabilized = warp_image(curr_frame, u, v)
+            stabilized = cv2.resize(stabilized,
+                                    (original_width, original_height))
+            stabilized = np.clip(stabilized, 0, 255).astype(np.uint8)
+            writer.write(np.ascontiguousarray(stabilized[out_rows, out_cols]))
+            prev_frame = curr_frame
+    finally:
+        capture.release()
+        if writer is not None:
+            writer.release()
+        cv2.destroyAllWindows()
 
 
 def lucas_kanade_faster_video_stabilization(
@@ -441,8 +615,8 @@ def lucas_kanade_faster_video_stabilization(
     Returns:
         None.
     """
-    """INSERT YOUR CODE HERE."""
-    pass
+    _faster_stabilization(input_video_path, output_video_path, window_size,
+                          max_iter, num_levels)
 
 
 def lucas_kanade_faster_video_stabilization_fix_effects(
@@ -465,7 +639,8 @@ def lucas_kanade_faster_video_stabilization_fix_effects(
     Returns:
         None.
     """
-    """INSERT YOUR CODE HERE."""
-    pass
-
-
+    # Warping leaves invalid (hole-filled) pixels near the frame borders;
+    # cutting a constant margin from every output frame removes them.
+    _faster_stabilization(input_video_path, output_video_path, window_size,
+                          max_iter, num_levels,
+                          crop=(start_rows, end_rows, start_cols, end_cols))
